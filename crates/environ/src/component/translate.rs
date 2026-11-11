@@ -75,6 +75,9 @@ pub struct Translator<'a, 'data> {
 
     /// The top-level import name for Wasmtime's unsafe intrinsics, if any.
     unsafe_intrinsics_import: Option<&'a str>,
+
+    /// Whether component definitions should be omitted from the host exports.
+    omit_component_exports: bool,
 }
 
 /// Representation of the syntactic scope of a component meaning where it is
@@ -452,6 +455,7 @@ impl<'a, 'data> Translator<'a, 'data> {
             static_modules: Default::default(),
             scope_vec,
             unsafe_intrinsics_import: None,
+            omit_component_exports: false,
         }
     }
 
@@ -460,6 +464,20 @@ impl<'a, 'data> Translator<'a, 'data> {
     pub fn expose_unsafe_intrinsics(&mut self, name: &'a str) -> &mut Self {
         assert!(self.unsafe_intrinsics_import.is_none());
         self.unsafe_intrinsics_import = Some(name);
+        self
+    }
+
+    /// Omit component definitions from the translated host export surface.
+    ///
+    /// By default, exporting a component definition to the host is unsupported
+    /// and translation fails. Embedders that do not expose component definitions
+    /// can enable this option to omit those exports, including definitions in
+    /// exported instances. Other exports and all instantiation initializers are
+    /// retained. Internal component exports remain available for instantiation.
+    ///
+    /// This does not permit importing component definitions from the host.
+    pub fn omit_component_exports(&mut self, enable: bool) -> &mut Self {
+        self.omit_component_exports = enable;
         self
     }
 
@@ -532,6 +550,7 @@ impl<'a, 'data> Translator<'a, 'data> {
             &self.result,
             &self.static_modules,
             &self.static_components,
+            self.omit_component_exports,
         )?;
 
         // Now that inlining has finished and the dataflow graph is complete,

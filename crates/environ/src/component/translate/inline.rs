@@ -57,6 +57,7 @@ pub(super) fn run(
     result: &Translation<'_>,
     nested_modules: &PrimaryMap<StaticModuleIndex, ModuleTranslation<'_>>,
     nested_components: &PrimaryMap<StaticComponentIndex, Translation<'_>>,
+    omit_component_exports: bool,
 ) -> Result<dfg::ComponentDfg> {
     let mut inliner = Inliner {
         nested_modules,
@@ -64,6 +65,7 @@ pub(super) fn run(
         result: Default::default(),
         import_path_interner: Default::default(),
         runtime_instances: PrimaryMap::default(),
+        omit_component_exports,
     };
 
     let index = RuntimeComponentInstanceIndex::from_u32(0);
@@ -151,6 +153,8 @@ pub(super) fn run(
 }
 
 struct Inliner<'a> {
+    /// Whether to omit component definitions when collecting host exports.
+    omit_component_exports: bool,
     /// The list of static modules that were found during initial translation of
     /// the component.
     ///
@@ -1743,6 +1747,9 @@ impl<'a> Inliner<'a> {
             // FIXME(#4283) should make an official decision on whether this is
             // the final treatment of this or not.
             ComponentItemDef::Component(_) => {
+                if self.omit_component_exports {
+                    return Ok(());
+                }
                 bail!("exporting a component from the root component is not supported")
             }
 
