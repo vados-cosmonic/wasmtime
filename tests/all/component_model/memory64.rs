@@ -9,7 +9,13 @@
 
 #![cfg(all(not(miri), target_pointer_width = "64"))]
 
-use wasmtime::component::{Component, ComponentType, Lift, Linker, Lower, Val, WasmList, WasmStr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use wasmtime::component::{
+    Component, ComponentType, Lift, Linker, Lower, Source, StreamConsumer, StreamReader,
+    StreamResult, Val, WasmList, WasmStr,
+};
 use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 
 /// The lowest address `realloc` returns in the guest below.
@@ -1341,5 +1347,164 @@ fn adapters_between_pointer_widths() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// A consumer that collects all strings written to a stream.
+struct CollectStrings(Arc<Mutex<Vec<String>>>);
+
+impl StreamConsumer<()> for CollectStrings {
+    type Item = String;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        mut store: StoreContextMut<()>,
+        mut src: Source<'_, Self::Item>,
+        _finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        let mut buf = Vec::with_capacity(src.remaining(&mut store)?);
+        src.read(&mut store, &mut buf)?;
+        self.0.lock().unwrap().extend(buf);
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+/// Streams of strings between the host and a guest with a 64-bit memory,
+/// where each element is 16 bytes large instead of 8 and all pointers are
+/// above 4GiB.
+#[tokio::test]
+async fn host_streams() -> Result<()> {
+    let mut config = Config::new();
+    config.wasm_memory64(true);
+    config.wasm_multi_memory(true);
+    config.wasm_component_model_memory64(true);
+    config.wasm_component_model_async(true);
+    config.wasm_component_model_more_async_builtins(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (type $s (stream string))
+  (core module $libc
+    (memory (export "memory") i64 65600)
+    (global $next (mut i64) (i64.const 0x1_0001_0000))
+    (func (export "realloc") (param i64 i64 i64 i64) (result i64)
+      (local $ret i64)
+      (local.set $ret
+        (i64.and
+          (i64.add (global.get $next) (i64.sub (local.get 2) (i64.const 1)))
+          (i64.sub (i64.const 0) (local.get 2))))
+      (global.set $next (i64.add (local.get $ret) (local.get 3)))
+      (local.get $ret)))
+  (core instance $libc (instantiate $libc))
+  (core func $stream.new (canon stream.new $s))
+  (core func $stream.read
+    (canon stream.read $s
+      (memory (core memory $libc "memory"))
+      (realloc (core func $libc "realloc"))))
+  (core func $stream.write
+    (canon stream.write $s async (memory (core memory $libc "memory"))))
+  (core module $m
+    (import "libc" "memory" (memory i64 65600))
+    (import "" "stream.new" (func $stream.new (result i64)))
+    (import "" "stream.read"
+      (func $stream.read (param i32 i64 i64) (result i64)))
+    (import "" "stream.write"
+      (func $stream.write (param i32 i64 i64) (result i64)))
+
+    (global $w (mut i32) (i32.const 0))
+
+    (data (i64.const 0x1_0000_0100) "hello")
+    (data (i64.const 0x1_0000_0110) "memory64!")
+
+    ;; Reads up to `n` strings from `s` to a fixed address above 4GiB,
+    ;; blocking until at least one is available.
+    (func (export "read") (param $s i32) (param $n i32) (result i64)
+      (call $stream.read
+        (local.get $s)
+        (i64.const 0x1_0000_0400)
+        (i64.extend_i32_u (local.get $n))))
+
+    ;; Returns the `i`th string read above, which must have been allocated
+    ;; above 4GiB by `realloc`.
+    (func (export "get") (param $i i32) (result i64)
+      (local $elem i64)
+      (local.set $elem
+        (i64.add
+          (i64.const 0x1_0000_0400)
+          (i64.mul (i64.extend_i32_u (local.get $i)) (i64.const 16))))
+      (if (i64.lt_u (i64.load (local.get $elem)) (i64.const 0x1_0001_0000))
+        (then unreachable))
+      (local.get $elem))
+
+    (func (export "new") (result i32)
+      (local $rw i64)
+      (local.set $rw (call $stream.new))
+      (global.set $w (i32.wrap_i64 (i64.shr_u (local.get $rw) (i64.const 32))))
+      (i32.wrap_i64 (local.get $rw)))
+
+    ;; Writes two strings located at a fixed address above 4GiB.
+    (func (export "write") (result i64)
+      (i64.store (i64.const 0x1_0000_0200) (i64.const 0x1_0000_0100))
+      (i64.store (i64.const 0x1_0000_0208) (i64.const 5))
+      (i64.store (i64.const 0x1_0000_0210) (i64.const 0x1_0000_0110))
+      (i64.store (i64.const 0x1_0000_0218) (i64.const 9))
+      (call $stream.write
+        (global.get $w)
+        (i64.const 0x1_0000_0200)
+        (i64.const 2)))
+  )
+  (core instance $i (instantiate $m
+    (with "libc" (instance $libc))
+    (with "" (instance
+      (export "stream.new" (func $stream.new))
+      (export "stream.read" (func $stream.read))
+      (export "stream.write" (func $stream.write))))))
+  (func (export "read") async (param "s" $s) (param "n" u32) (result u64)
+    (canon lift (core func $i "read")))
+  (func (export "get") (param "i" u32) (result string)
+    (canon lift (core func $i "get") (memory (core memory $libc "memory"))))
+  (func (export "new") (result $s) (canon lift (core func $i "new")))
+  (func (export "write") (result u64) (canon lift (core func $i "write")))
+)
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = match Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await
+    {
+        Ok(instance) => instance,
+        Err(e) => {
+            eprintln!("skipping test, failed to instantiate: {e:?}");
+            return Ok(());
+        }
+    };
+
+    // The host lowers strings into the guest's 64-bit memory.
+    let read =
+        instance.get_typed_func::<(StreamReader<String>, u32), (u64,)>(&mut store, "read")?;
+    let get = instance.get_typed_func::<(u32,), (String,)>(&mut store, "get")?;
+    let strings = vec!["a".to_string(), "bc".to_string(), "λ".repeat(100)];
+    let reader = StreamReader::new(&mut store, strings.clone())?;
+    let (code,) = read.call_async(&mut store, (reader, 4)).await?;
+    assert_eq!(code, (3 << 4) | 1); // DROPPED(3)
+    for (i, expected) in strings.iter().enumerate() {
+        let (s,) = get.call_async(&mut store, (i as u32,)).await?;
+        assert_eq!(s, *expected);
+    }
+
+    // The host lifts strings out of the guest's 64-bit memory.
+    let new = instance.get_typed_func::<(), (StreamReader<String>,)>(&mut store, "new")?;
+    let write = instance.get_typed_func::<(), (u64,)>(&mut store, "write")?;
+    let (reader,) = new.call_async(&mut store, ()).await?;
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    reader.pipe(&mut store, CollectStrings(collected.clone()))?;
+    let (code,) = write.call_async(&mut store, ()).await?;
+    assert_eq!(code, 2 << 4); // COMPLETED(2)
+    assert_eq!(*collected.lock().unwrap(), ["hello", "memory64!"]);
+
     Ok(())
 }

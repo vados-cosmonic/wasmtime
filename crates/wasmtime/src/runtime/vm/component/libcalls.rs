@@ -807,7 +807,7 @@ fn waitable_set_wait(
     _caller: u32,
     options: u32,
     set: u32,
-    payload: u32,
+    payload: u64,
 ) -> Result<u32> {
     instance.waitable_set_wait(store, OptionsIndex::from_u32(options), set, payload)
 }
@@ -819,7 +819,7 @@ fn waitable_set_poll(
     _caller: u32,
     options: u32,
     set: u32,
-    payload: u32,
+    payload: u64,
 ) -> Result<u32> {
     instance.waitable_set_poll(store, OptionsIndex::from_u32(options), set, payload)
 }
@@ -1022,7 +1022,7 @@ fn future_write(
     ty: u32,
     options: u32,
     future: u32,
-    address: u32,
+    address: u64,
 ) -> Result<u32> {
     store.component_async_store().future_write(
         instance,
@@ -1042,7 +1042,7 @@ fn future_read(
     ty: u32,
     options: u32,
     future: u32,
-    address: u32,
+    address: u64,
 ) -> Result<u32> {
     store.component_async_store().future_read(
         instance,
@@ -1134,8 +1134,8 @@ fn stream_write(
     ty: u32,
     options: u32,
     stream: u32,
-    address: u32,
-    count: u32,
+    address: u64,
+    count: u64,
 ) -> Result<u32> {
     store.component_async_store().stream_write(
         instance,
@@ -1156,8 +1156,8 @@ fn stream_read(
     ty: u32,
     options: u32,
     stream: u32,
-    address: u32,
-    count: u32,
+    address: u64,
+    count: u64,
 ) -> Result<u32> {
     store.component_async_store().stream_read(
         instance,
@@ -1242,8 +1242,8 @@ fn flat_stream_write(
     payload_size: u32,
     payload_align: u32,
     stream: u32,
-    address: u32,
-    count: u32,
+    address: u64,
+    count: u64,
 ) -> Result<u32> {
     store.component_async_store().flat_stream_write(
         instance,
@@ -1268,8 +1268,8 @@ fn flat_stream_read(
     payload_size: u32,
     payload_align: u32,
     stream: u32,
-    address: u32,
-    count: u32,
+    address: u64,
+    count: u64,
 ) -> Result<u32> {
     store.component_async_store().flat_stream_read(
         instance,
@@ -1291,8 +1291,8 @@ fn error_context_new(
     _caller_instance: u32,
     ty: u32,
     options: u32,
-    debug_msg_address: u32,
-    debug_msg_len: u32,
+    debug_msg_address: u64,
+    debug_msg_len: u64,
 ) -> Result<u32> {
     instance.error_context_new(
         &mut **store,
@@ -1311,7 +1311,7 @@ fn error_context_debug_message(
     ty: u32,
     options: u32,
     err_ctx_handle: u32,
-    debug_msg_address: u32,
+    debug_msg_address: u64,
 ) -> Result<()> {
     store.component_async_store().error_context_debug_message(
         instance,

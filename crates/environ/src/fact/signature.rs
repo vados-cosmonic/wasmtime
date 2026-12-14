@@ -159,14 +159,13 @@ impl ComponentTypesBuilder {
         };
 
         let lower_ty = &self[lower.ty];
+        let lower_ptr_ty = lower.options.data_model.unwrap_memory().ptr();
         let lower_result_tys = &self[lower_ty.results];
         let results = if lower.options.async_ {
-            // Add return pointer
-            //
-            // FIXME(#4311): the return pointer points into the caller's
-            // memory, so this should be the lower side's pointer type.
+            // Add return pointer, which points into the caller's memory and
+            // thus uses the lower side's pointer type.
             if !lower_result_tys.types.is_empty() {
-                params.push(lift_ptr_ty);
+                params.push(lower_ptr_ty);
             }
             Vec::new()
         } else {
@@ -177,12 +176,9 @@ impl ComponentTypesBuilder {
             ) {
                 Some(list) => list,
                 None => {
-                    // Add return pointer
-                    //
-                    // FIXME(#4311): the return pointer points into the
-                    // caller's memory, so this should be the lower side's
-                    // pointer type.
-                    params.push(lift_ptr_ty);
+                    // Add return pointer, which points into the caller's
+                    // memory and thus uses the lower side's pointer type.
+                    params.push(lower_ptr_ty);
                     Vec::new()
                 }
             }

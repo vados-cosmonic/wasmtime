@@ -1354,6 +1354,20 @@ impl<'a, 'data> Translator<'a, 'data> {
                             table_index,
                         } => {
                             let func = self.core_func_signature(core_func_index)?;
+                            // FIXME(#4311): the runtime implementation of this
+                            // intrinsic only supports 32-bit tables and `i32`
+                            // closures at this time.
+                            {
+                                let types = self.validator.types(0).unwrap();
+                                let ty =
+                                    types[types.core_function_at(core_func_index)].unwrap_func();
+                                if ty.params() != [wasmparser::ValType::I32; 2] {
+                                    bail!(
+                                        "`thread.new-indirect` with a 64-bit table or an \
+                                         `i64` closure is not supported yet"
+                                    );
+                                }
+                            }
                             core_func_index += 1;
                             let types = self.validator.types(0).unwrap();
                             let start_func_ty =
