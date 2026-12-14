@@ -867,6 +867,7 @@ impl CanonicalAbiInfo {
     }
 
     /// Same as `next_field32`, but bumps a usize pointer
+    #[inline]
     pub fn next_field32_size(&self, offset: &mut usize) -> usize {
         let cur = u32::try_from(*offset).unwrap();
         let cur = align_to(cur, self.align32) + self.size32;
@@ -882,11 +883,43 @@ impl CanonicalAbiInfo {
     }
 
     /// Same as `next_field64`, but bumps a usize pointer
+    ///
+    /// Note that unlike `next_field32_size` the `offset` here may be larger
+    /// than 4GiB as it may be an absolute offset within a 64-bit linear
+    /// memory, so all arithmetic is done with `usize`.
+    #[inline]
     pub fn next_field64_size(&self, offset: &mut usize) -> usize {
-        let cur = u32::try_from(*offset).unwrap();
-        let cur = align_to(cur, self.align64) + self.size64;
-        *offset = usize::try_from(cur).unwrap();
-        usize::try_from(cur - self.size64).unwrap()
+        let align = usize::try_from(self.align64).unwrap();
+        let size = usize::try_from(self.size64).unwrap();
+        debug_assert!(align.is_power_of_two());
+        let start = offset.checked_add(align - 1).unwrap() & !(align - 1);
+        *offset = start.checked_add(size).unwrap();
+        start
+    }
+
+    /// Returns the byte size of this type in a 64-bit memory if `memory64` is
+    /// `true`, or otherwise in a 32-bit memory.
+    #[inline]
+    pub const fn size(&self, memory64: bool) -> u32 {
+        if memory64 { self.size64 } else { self.size32 }
+    }
+
+    /// Returns the byte alignment of this type in a 64-bit memory if
+    /// `memory64` is `true`, or otherwise in a 32-bit memory.
+    #[inline]
+    pub const fn align(&self, memory64: bool) -> u32 {
+        if memory64 { self.align64 } else { self.align32 }
+    }
+
+    /// Same as `next_field32_size` or `next_field64_size` depending on
+    /// whether `memory64` is `false` or `true`.
+    #[inline]
+    pub fn next_field_size(&self, memory64: bool, offset: &mut usize) -> usize {
+        if memory64 {
+            self.next_field64_size(offset)
+        } else {
+            self.next_field32_size(offset)
+        }
     }
 
     /// Returns ABI information for a structure which contains `count` flags.
@@ -1046,6 +1079,17 @@ impl VariantInfo {
             abi,
         )
     }
+    /// Returns the offset of the payload from the start of the variant in a
+    /// 64-bit memory if `memory64` is `true`, or otherwise in a 32-bit memory.
+    #[inline]
+    pub const fn payload_offset(&self, memory64: bool) -> u32 {
+        if memory64 {
+            self.payload_offset64
+        } else {
+            self.payload_offset32
+        }
+    }
+
     /// TODO
     pub const fn new_static(cases: &[Option<CanonicalAbiInfo>]) -> VariantInfo {
         let size = match DiscriminantSize::from_count(cases.len()) {
@@ -1428,6 +1472,20 @@ pub struct TypeMap {
     /// Offset in bytes from the start of the entry tuple to the value field in
     /// memory64.
     pub value_offset64: u32,
+}
+
+impl TypeMap {
+    /// Returns the offset in bytes from the start of the entry tuple to the
+    /// value field in a 64-bit memory if `memory64` is `true`, or otherwise in
+    /// a 32-bit memory.
+    #[inline]
+    pub fn value_offset(&self, memory64: bool) -> u32 {
+        if memory64 {
+            self.value_offset64
+        } else {
+            self.value_offset32
+        }
+    }
 }
 
 /// Shape of a "fixed size list" interface type.

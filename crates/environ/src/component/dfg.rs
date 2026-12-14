@@ -540,6 +540,7 @@ pub enum CanonicalOptionsDataModel {
     LinearMemory {
         memory: Option<MemoryId>,
         realloc: Option<ReallocId>,
+        memory64: bool,
     },
 }
 
@@ -886,12 +887,15 @@ impl LinearizeDfg<'_> {
         let options = &self.dfg.options[options];
         let data_model = match options.data_model {
             CanonicalOptionsDataModel::Gc {} => info::CanonicalOptionsDataModel::Gc {},
-            CanonicalOptionsDataModel::LinearMemory { memory, realloc } => {
-                info::CanonicalOptionsDataModel::LinearMemory(LinearMemoryOptions {
-                    memory: memory.map(|mem| self.runtime_memory(mem)),
-                    realloc: realloc.map(|mem| self.runtime_realloc(mem)),
-                })
-            }
+            CanonicalOptionsDataModel::LinearMemory {
+                memory,
+                realloc,
+                memory64,
+            } => info::CanonicalOptionsDataModel::LinearMemory(LinearMemoryOptions {
+                memory: memory.map(|mem| self.runtime_memory(mem)),
+                realloc: realloc.map(|mem| self.runtime_realloc(mem)),
+                memory64,
+            }),
         };
         let callback = options.callback.map(|mem| self.runtime_callback(mem));
         let post_return = options.post_return.map(|mem| self.runtime_post_return(mem));

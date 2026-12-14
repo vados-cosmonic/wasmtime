@@ -111,6 +111,10 @@ struct ComponentInner {
     /// locks when calling `realloc` via `TypedFunc::call_raw`.
     realloc_func_type: Arc<FuncType>,
 
+    /// Same as `realloc_func_type`, but for components which use 64-bit linear
+    /// memories where `realloc` uses `i64` instead of `i32`.
+    realloc64_func_type: Arc<FuncType>,
+
     /// The checksum of the source binary from which the module was compiled.
     checksum: WasmChecksum,
 }
@@ -485,6 +489,11 @@ impl Component {
             [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             [ValType::I32],
         )?)?;
+        let realloc64_func_type = try_new::<Arc<_>>(FuncType::try_new(
+            engine,
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        )?)?;
 
         Ok(Component {
             inner: try_new::<Arc<_>>(ComponentInner {
@@ -496,6 +505,7 @@ impl Component {
                 info,
                 index,
                 realloc_func_type,
+                realloc64_func_type,
                 checksum,
             })?,
         })
@@ -909,8 +919,14 @@ impl Component {
         Arc::ptr_eq(&a.inner, &b.inner)
     }
 
-    pub(crate) fn realloc_func_ty(&self) -> &Arc<FuncType> {
-        &self.inner.realloc_func_type
+    /// Returns the type of the canonical ABI `realloc` function for either
+    /// 32-bit or 64-bit linear memories depending on `memory64`.
+    pub(crate) fn realloc_func_ty(&self, memory64: bool) -> &Arc<FuncType> {
+        if memory64 {
+            &self.inner.realloc64_func_type
+        } else {
+            &self.inner.realloc_func_type
+        }
     }
 
     #[allow(

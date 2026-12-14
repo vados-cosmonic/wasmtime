@@ -471,8 +471,8 @@ impl Expander for LiftExpander {
                 quote!(#ident: <#ty as #wt::component::Lift>::linear_lift_from_memory(
                 cx, #field_ty,
                 &bytes
-                    [<#ty as #wt::component::ComponentType>::ABI.next_field32_size(&mut offset)..]
-                    [..<#ty as #wt::component::ComponentType>::SIZE32]
+                    [<#ty as #wt::component::ComponentType>::ABI.next_field_size(cx.memory64(), &mut offset)..]
+                    [..<#ty as #wt::component::ComponentType>::size(cx.memory64())]
             )?,),
             );
         }
@@ -510,7 +510,7 @@ impl Expander for LiftExpander {
                     #extract_ty
                     debug_assert!(
                         (bytes.as_ptr() as usize)
-                            % (<Self as #wt::component::ComponentType>::ALIGN32 as usize)
+                            % (<Self as #wt::component::ComponentType>::align(cx.memory64()) as usize)
                             == 0
                     );
                     let mut offset = 0;
@@ -552,7 +552,7 @@ impl Expander for LiftExpander {
 
                 loads.extend(
                     quote!(#index_quoted => Self::#ident(<#ty as #wt::component::Lift>::linear_lift_from_memory(
-                        cx, #payload_ty, &payload[..<#ty as #wt::component::ComponentType>::SIZE32]
+                        cx, #payload_ty, &payload[..<#ty as #wt::component::ComponentType>::size(cx.memory64())]
                     )?),),
                 );
             } else {
@@ -599,10 +599,10 @@ impl Expander for LiftExpander {
                     ty: #internal::InterfaceType,
                     bytes: &[u8],
                 ) -> #wt::Result<Self> {
-                    let align = <Self as #wt::component::ComponentType>::ALIGN32;
+                    let align = <Self as #wt::component::ComponentType>::align(cx.memory64());
                     debug_assert!((bytes.as_ptr() as usize) % (align as usize) == 0);
                     let discrim = #from_bytes;
-                    let payload_offset = <Self as #internal::ComponentVariant>::PAYLOAD_OFFSET32;
+                    let payload_offset = <Self as #internal::ComponentVariant>::payload_offset(cx.memory64());
                     let payload = &bytes[payload_offset..];
                     #extract_ty
                     Ok(match discrim {
@@ -711,7 +711,7 @@ impl Expander for LowerExpander {
                 &self.#ident,
                 cx,
                 #field_ty,
-                <#ty as #wt::component::ComponentType>::ABI.next_field32_size(&mut offset),
+                <#ty as #wt::component::ComponentType>::ABI.next_field_size(cx.memory64(), &mut offset),
             )?;));
         }
 
@@ -746,7 +746,7 @@ impl Expander for LowerExpander {
                     ty: #internal::InterfaceType,
                     mut offset: usize
                 ) -> #wt::Result<()> {
-                    debug_assert!(offset % (<Self as #wt::component::ComponentType>::ALIGN32 as usize) == 0);
+                    debug_assert!(offset % (<Self as #wt::component::ComponentType>::align(cx.memory64()) as usize) == 0);
                     #extract_ty
                     #stores
                     Ok(())
@@ -788,7 +788,7 @@ impl Expander for LowerExpander {
                 store = quote!(value.linear_lower_to_memory(
                     cx,
                     #ty,
-                    offset + <Self as #internal::ComponentVariant>::PAYLOAD_OFFSET32,
+                    offset + <Self as #internal::ComponentVariant>::payload_offset(cx.memory64()),
                 ));
             } else {
                 pattern = quote!(Self::#ident);
@@ -846,7 +846,7 @@ impl Expander for LowerExpander {
                     mut offset: usize
                 ) -> #wt::Result<()> {
                     #extract_ty
-                    debug_assert!(offset % (<Self as #wt::component::ComponentType>::ALIGN32 as usize) == 0);
+                    debug_assert!(offset % (<Self as #wt::component::ComponentType>::align(cx.memory64()) as usize) == 0);
                     match self {
                         #stores
                     }

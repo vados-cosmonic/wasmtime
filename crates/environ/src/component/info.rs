@@ -540,6 +540,11 @@ pub struct LinearMemoryOptions {
     pub memory: Option<RuntimeMemoryIndex>,
     /// The realloc function used by these options, if specified.
     pub realloc: Option<RuntimeReallocIndex>,
+    /// Whether `memory` is a 64-bit linear memory, meaning that pointers and
+    /// lengths use the 64-bit variant of the canonical ABI.
+    ///
+    /// This is always `false` if `memory` is `None`.
+    pub memory64: bool,
 }
 
 /// The data model for objects that are not unboxed in locals.
@@ -584,6 +589,16 @@ impl CanonicalOptions {
         match self.data_model {
             CanonicalOptionsDataModel::Gc {} => None,
             CanonicalOptionsDataModel::LinearMemory(opts) => opts.memory,
+        }
+    }
+
+    /// Returns whether these options use the 64-bit variant of the canonical
+    /// ABI because their linear memory is a 64-bit memory.
+    #[inline]
+    pub fn memory64(&self) -> bool {
+        match self.data_model {
+            CanonicalOptionsDataModel::Gc {} => false,
+            CanonicalOptionsDataModel::LinearMemory(opts) => opts.memory64,
         }
     }
 }

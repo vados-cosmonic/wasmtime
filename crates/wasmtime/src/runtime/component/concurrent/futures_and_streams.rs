@@ -3524,10 +3524,11 @@ impl Instance {
                 if let Some(val) = val {
                     let lower =
                         &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
-                    let ptr = func::validate_inbounds_dynamic(
+                    let ptr = func::validate_inbounds(
                         read_abi,
+                        lower.memory64(),
                         lower.as_slice(),
-                        &ValRaw::u32(read_address.try_into()?),
+                        read_address,
                     )?;
                     let ty = match read_payload_ty {
                         Some(ty) => ty,

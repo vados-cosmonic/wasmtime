@@ -4816,6 +4816,7 @@ impl Instance {
         };
         let ptr = crate::component::func::validate_inbounds_dynamic(
             &CanonicalAbiInfo::POINTER_PAIR,
+            false,
             self.options_memory(store, params.options),
             &ValRaw::u32(params.payload),
         )?;
