@@ -3139,14 +3139,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 // Update the remaining count, falling through to break out if it's zero
                 // now.
                 //
-                // FIXME(#4311): needs memory64 treatment, `remaining` is an
-                // i32 but this uses pointer-width instructions for a 64-bit
-                // source memory
+                // Note that `remaining` is always an `i32` regardless of the
+                // pointer width of either memory as it's the statically known
+                // length of the list.
                 self.instruction(LocalGet(remaining.idx));
-                self.ptr_iconst(src_mem_opts, -1);
-                self.ptr_add(src_mem_opts);
+                self.instruction(I32Const(-1));
+                self.instruction(I32Add);
                 self.instruction(LocalTee(remaining.idx));
-                self.ptr_br_if(src_mem_opts, 0);
+                self.instruction(BrIf(0));
                 self.instruction(End); // end of loop
 
                 self.free_temp_local(cur_dst_ptr);
