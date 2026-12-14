@@ -395,7 +395,9 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
-                                // FIXME(#4311): needs memory64 handling
+                                // Note that flat payloads contain no
+                                // pointers, so their layout is the same in
+                                // 32-bit and 64-bit memories.
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -433,7 +435,9 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
-                                // FIXME(#4311): needs memory64 handling
+                                // Note that flat payloads contain no
+                                // pointers, so their layout is the same in
+                                // 32-bit and 64-bit memories.
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -781,8 +785,9 @@ impl<'a> TrampolineCompiler<'a> {
                 start_func_table_idx,
                 start_func_ty_idx,
             } => {
-                // FIXME(#4311): the wasm arguments are `i64` for a 64-bit
-                // table or an `i64` closure, but the libcall takes `u32`s
+                // Note that the wasm arguments here are always `i32` as
+                // 64-bit tables and `i64` closures are rejected during
+                // translation of the component.
                 self.translate_libcall(
                     host::thread_new_indirect,
                     TrapSentinel::NegativeOne,
@@ -1298,8 +1303,20 @@ impl<'a> TrampolineCompiler<'a> {
     ) -> ir::Inst {
         let (host_sig, index) = get_libcall(self.isa, &mut self.builder.func);
         let host_fn = self.load_libcall(vmctx, index);
+
+        // Libcalls which take pointers or lengths in linear memory always take
+        // them as 64-bit values. Core wasm provides an `i32` for 32-bit
+        // memories, however, so zero-extend those arguments as necessary.
+        let mut args = args.to_vec();
+        for (i, arg) in args.iter_mut().enumerate() {
+            let expected = self.builder.func.dfg.signatures[host_sig].params[i].value_type;
+            let actual = self.builder.func.dfg.value_type(*arg);
+            if actual == ir::types::I32 && expected == ir::types::I64 {
+                *arg = self.builder.ins().uextend(ir::types::I64, *arg);
+            }
+        }
         self.compiler
-            .call_indirect_host(&mut self.builder, index, host_sig, host_fn, args)
+            .call_indirect_host(&mut self.builder, index, host_sig, host_fn, &args)
     }
 
     fn check_may_leave(&mut self, trampoline: &Trampoline) {

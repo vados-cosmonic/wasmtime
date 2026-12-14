@@ -313,7 +313,8 @@ where
         //
         // Note that `realloc` will bake in a check that the returned pointer is
         // in-bounds.
-        let ptr = cx.realloc(0, 0, Params::ALIGN32, Params::SIZE32)?;
+        let memory64 = cx.memory64();
+        let ptr = cx.realloc(0, 0, Params::align(memory64), Params::size(memory64))?;
         params.linear_lower_to_memory(cx, ty, ptr)?;
 
         // Note that the pointer here is stored as a 64-bit integer. This allows
@@ -351,16 +352,16 @@ where
         dst: &ValRaw,
     ) -> Result<Return> {
         assert!(Return::flatten_count() > MAX_FLAT_RESULTS);
-        // FIXME(#4311): needs to read an i64 for memory64
-        let ptr = usize::try_from(dst.get_u32())?;
-        if ptr % usize::try_from(Return::ALIGN32)? != 0 {
+        let memory64 = cx.memory64();
+        let ptr = lift_pointer_from_flat(cx, dst)?;
+        if ptr % usize::try_from(Return::align(memory64))? != 0 {
             bail!("return pointer not aligned");
         }
 
         let bytes = cx
             .memory()
             .get(ptr..)
-            .and_then(|b| b.get(..Return::SIZE32))
+            .and_then(|b| b.get(..Return::size(memory64)))
             .ok_or_else(|| crate::format_err!("pointer out of bounds of memory"))?;
         Return::linear_lift_from_memory(cx, ty, bytes)
     }
@@ -526,6 +527,32 @@ pub unsafe trait ComponentType: Send + Sync {
     const SIZE32: usize = Self::ABI.size32 as usize;
     #[doc(hidden)]
     const ALIGN32: u32 = Self::ABI.align32;
+    #[doc(hidden)]
+    const SIZE64: usize = Self::ABI.size64 as usize;
+    #[doc(hidden)]
+    const ALIGN64: u32 = Self::ABI.align64;
+
+    /// Returns the byte size of this type in linear memory, which depends on
+    /// whether the memory is 64-bit or not for types that contain pointers.
+    ///
+    /// Note that for types which have the same layout in 32-bit and 64-bit
+    /// memories this is a constant after inlining.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn size(memory64: bool) -> usize {
+        if memory64 { Self::SIZE64 } else { Self::SIZE32 }
+    }
+
+    /// Same as [`ComponentType::size`], but for the alignment of this type.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn align(memory64: bool) -> u32 {
+        if memory64 {
+            Self::ALIGN64
+        } else {
+            Self::ALIGN32
+        }
+    }
 
     #[doc(hidden)]
     const IS_RUST_UNIT_TYPE: bool = false;
@@ -562,6 +589,18 @@ pub unsafe trait ComponentVariant: ComponentType {
     const CASES: &'static [Option<CanonicalAbiInfo>];
     const INFO: VariantInfo = VariantInfo::new_static(Self::CASES);
     const PAYLOAD_OFFSET32: usize = Self::INFO.payload_offset32 as usize;
+    const PAYLOAD_OFFSET64: usize = Self::INFO.payload_offset64 as usize;
+
+    /// Returns the offset of this variant's payload in linear memory, see
+    /// [`ComponentType::size`] for more information about `memory64`.
+    #[inline(always)]
+    fn payload_offset(memory64: bool) -> usize {
+        if memory64 {
+            Self::PAYLOAD_OFFSET64
+        } else {
+            Self::PAYLOAD_OFFSET32
+        }
+    }
 }
 
 /// Host types which can be passed to WebAssembly components.
@@ -655,9 +694,10 @@ pub unsafe trait Lower: ComponentType {
     where
         Self: Sized,
     {
+        let size = Self::size(cx.memory64());
         for item in items {
             item.linear_lower_to_memory(cx, ty, offset)?;
-            offset += Self::SIZE32;
+            offset += size;
         }
         Ok(())
     }
@@ -1279,51 +1319,135 @@ unsafe impl Lift for char {
     }
 }
 
-fn lift_pointer_pair_from_flat(
+/// Lifts a single pointer from its flat representation, which is an `i32` for
+/// 32-bit memories and an `i64` for 64-bit memories.
+///
+/// The returned pointer is not validated to be in-bounds, but it's validated
+/// to fit in a host `usize`. A pointer that doesn't fit in a `usize` can't
+/// possibly be in-bounds of any linear memory on this host, so an error is
+/// returned in that case.
+#[inline]
+pub(crate) fn lift_pointer_from_flat(cx: &LiftContext<'_>, src: &ValRaw) -> Result<usize> {
+    if cx.memory64() {
+        guest_u64_to_usize(src.get_u64())
+    } else {
+        Ok(usize::try_from(src.get_u32())?)
+    }
+}
+
+/// Converts a pointer or length provided by a 64-bit guest to a host `usize`,
+/// returning an error if it doesn't fit.
+///
+/// This never truncates the guest-provided value.
+#[inline]
+pub(crate) fn guest_u64_to_usize(val: u64) -> Result<usize> {
+    match usize::try_from(val) {
+        Ok(val) => Ok(val),
+        Err(_) => bail!("pointer or length out of bounds of memory"),
+    }
+}
+
+/// Lifts a pointer/length pair from its flat representation.
+///
+/// The values returned here are the raw values provided by the guest,
+/// zero-extended to 64-bits for 32-bit memories. They are not yet validated in
+/// any way.
+#[inline]
+fn lift_raw_pointer_pair_from_flat(cx: &LiftContext<'_>, src: &[ValRaw; 2]) -> (u64, u64) {
+    if cx.memory64() {
+        (src[0].get_u64(), src[1].get_u64())
+    } else {
+        (u64::from(src[0].get_u32()), u64::from(src[1].get_u32()))
+    }
+}
+
+/// Same as `lift_raw_pointer_pair_from_flat`, but reads the pair from linear
+/// memory where `bytes` is 8 bytes large for 32-bit memories and 16 bytes large
+/// for 64-bit memories.
+#[inline]
+fn lift_raw_pointer_pair_from_memory(cx: &LiftContext<'_>, bytes: &[u8]) -> (u64, u64) {
+    if cx.memory64() {
+        let ptr = u64::from_le_bytes(*bytes[..8].as_array().unwrap());
+        let len = u64::from_le_bytes(*bytes[8..16].as_array().unwrap());
+        (ptr, len)
+    } else {
+        let ptr = u32::from_le_bytes(*bytes[..4].as_array().unwrap());
+        let len = u32::from_le_bytes(*bytes[4..8].as_array().unwrap());
+        (u64::from(ptr), u64::from(len))
+    }
+}
+
+#[inline]
+pub(crate) fn lift_pointer_pair_from_flat(
     cx: &mut LiftContext<'_>,
     src: &[ValRaw; 2],
 ) -> Result<(usize, usize)> {
-    // FIXME(#4311): needs memory64 treatment
-    let _ = cx; // this will be needed for memory64 in the future
-    let ptr = src[0].get_u32();
-    let len = src[1].get_u32();
-    Ok((usize::try_from(ptr)?, usize::try_from(len)?))
+    let (ptr, len) = lift_raw_pointer_pair_from_flat(cx, src);
+    Ok((guest_u64_to_usize(ptr)?, guest_u64_to_usize(len)?))
 }
 
-fn lift_pointer_pair_from_memory(cx: &mut LiftContext<'_>, bytes: &[u8]) -> Result<(usize, usize)> {
-    // FIXME(#4311): needs memory64 treatment
-    let _ = cx; // this will be needed for memory64 in the future
-    let ptr = u32::from_le_bytes(*bytes[..4].as_array().unwrap());
-    let len = u32::from_le_bytes(*bytes[4..].as_array().unwrap());
-    Ok((usize::try_from(ptr)?, usize::try_from(len)?))
+#[inline]
+pub(crate) fn lift_pointer_pair_from_memory(
+    cx: &mut LiftContext<'_>,
+    bytes: &[u8],
+) -> Result<(usize, usize)> {
+    let (ptr, len) = lift_raw_pointer_pair_from_memory(cx, bytes);
+    Ok((guest_u64_to_usize(ptr)?, guest_u64_to_usize(len)?))
 }
 
-fn lower_pointer_pair_to_flat<T>(
+/// Lowers a pointer/length pair into its flat representation.
+///
+/// Note that `len` is a `u64` here to accommodate the tag bit of
+/// `latin1+utf16` strings in 64-bit memories, which is bit 63 and wouldn't
+/// fit in a `usize` on 32-bit hosts.
+#[inline]
+pub(crate) fn lower_pointer_pair_to_flat<T>(
     cx: &mut LowerContext<T>,
     dst: &mut MaybeUninit<[ValRaw; 2]>,
     ptr: usize,
-    len: usize,
+    len: u64,
 ) {
     // See "WRITEPTR64" above for why this is always storing a 64-bit
-    // integer.
-    let _ = cx; // this will eventually be needed for memory64 information.
+    // integer regardless of the size of linear memory.
+    let _ = cx;
     map_maybe_uninit!(dst[0]).write(ValRaw::i64(ptr as i64));
     map_maybe_uninit!(dst[1]).write(ValRaw::i64(len as i64));
 }
 
-fn lower_pointer_pair_to_memory<T>(
+/// Same as `lower_pointer_pair_to_flat`, but stores into linear memory at
+/// `offset`.
+#[inline]
+pub(crate) fn lower_pointer_pair_to_memory<T>(
     cx: &mut LowerContext<T>,
     offset: usize,
     ptr: usize,
-    len: usize,
+    len: u64,
 ) {
-    // FIXME(#4311): needs memory64 handling
-    *cx.get(offset + 0) = u32::try_from(ptr).unwrap().to_le_bytes();
-    *cx.get(offset + 4) = u32::try_from(len).unwrap().to_le_bytes();
+    if cx.memory64() {
+        *cx.get(offset + 0) = u64::try_from(ptr).unwrap().to_le_bytes();
+        *cx.get(offset + 8) = len.to_le_bytes();
+    } else {
+        // Note that these `unwrap`s are guaranteed to succeed since `ptr` was
+        // returned from `realloc` as a 32-bit value and `len` is either a
+        // length of a list that fits in a 32-bit memory or a tagged string
+        // length where the tag is bit 31.
+        *cx.get(offset + 0) = u32::try_from(ptr).unwrap().to_le_bytes();
+        *cx.get(offset + 4) = u32::try_from(len).unwrap().to_le_bytes();
+    }
 }
 
-// FIXME(#4311): these probably need different constants for memory64
-const UTF16_TAG: usize = 1 << 31;
+/// Returns the bit used in the length of a `latin1+utf16` string to indicate
+/// that it's encoded with utf16.
+///
+/// This is the upper bit of the length which is bit 31 for 32-bit memories and
+/// bit 63 for 64-bit memories.
+#[inline]
+pub(crate) fn utf16_tag(memory64: bool) -> u64 {
+    if memory64 { 1 << 63 } else { 1 << 31 }
+}
+
+// Note that the canonical ABI limits the byte length of strings to the same
+// value regardless of the size of linear memory.
 const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
 
 // Note that this is similar to `ComponentType for WasmStr` except it can only
@@ -1361,14 +1485,17 @@ unsafe impl Lower for str {
         offset: usize,
     ) -> Result<()> {
         debug_assert!(matches!(ty, InterfaceType::String));
-        debug_assert!(offset % (Self::ALIGN32 as usize) == 0);
+        debug_assert!(offset % (Self::align(cx.memory64()) as usize) == 0);
         let (ptr, len) = lower_string(cx, self)?;
         lower_pointer_pair_to_memory(cx, offset, ptr, len);
         Ok(())
     }
 }
 
-fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize, usize)> {
+/// Lowers `string` into linear memory, returning the pointer to the string as
+/// well as its "tagged code units" which is what's stored as the length of the
+/// string in the canonical ABI.
+pub(crate) fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize, u64)> {
     // Note that in general the wasm module can't assume anything about what the
     // host strings are encoded as. Additionally hosts are allowed to have
     // differently-encoded strings at runtime. Finally when copying a string
@@ -1399,7 +1526,7 @@ fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize,
             let ptr = cx.realloc(0, 0, 1, string.len())?;
             cx.slice_range_mut(ptr, string.len())
                 .copy_from_slice(string.as_bytes());
-            Ok((ptr, string.len()))
+            Ok((ptr, u64::try_from(string.len())?))
         }
 
         // This corresponds to `store_utf8_to_utf16` in the canonical ABI. Here
@@ -1425,7 +1552,7 @@ fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize,
             if (copied * 2) < size {
                 ptr = cx.realloc(ptr, size, 2, copied * 2)?;
             }
-            Ok((ptr, copied))
+            Ok((ptr, u64::try_from(copied)?))
         }
 
         StringEncoding::CompactUtf16 => {
@@ -1475,12 +1602,12 @@ fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize,
                 if worst_case > 2 * result {
                     ptr = cx.realloc(ptr, worst_case, 2, 2 * result)?;
                 }
-                return Ok((ptr, result | UTF16_TAG));
+                return Ok((ptr, u64::try_from(result)? | utf16_tag(cx.memory64())));
             }
             if result < bytes.len() {
                 ptr = cx.realloc(ptr, bytes.len(), 2, result)?;
             }
-            Ok((ptr, result))
+            Ok((ptr, u64::try_from(result)?))
         }
     }
 }
@@ -1517,22 +1644,38 @@ fn lower_string<T>(cx: &mut LowerContext<'_, T>, string: &str) -> Result<(usize,
 /// [`Lift`].
 pub struct WasmStr {
     ptr: usize,
+    /// The number of code units in this string, which notably does not have
+    /// the utf16 tag bit of `latin1+utf16` strings, that's in `utf16` below.
     len: usize,
+    /// Whether or not a `latin1+utf16`-encoded string is encoded as utf16.
+    utf16: bool,
     options: OptionsIndex,
     instance: Instance,
 }
 
 impl WasmStr {
-    pub(crate) fn new(ptr: usize, len: usize, cx: &mut LiftContext<'_>) -> Result<WasmStr> {
+    /// Creates a new string from the raw `ptr` and `len` values provided by
+    /// the guest.
+    ///
+    /// Both `ptr` and `len` are either full 64-bit values from a 64-bit
+    /// memory or zero-extended 32-bit values from a 32-bit memory. Here `len`
+    /// are the "tagged code units" of the canonical ABI.
+    pub(crate) fn new(ptr: u64, len: u64, cx: &mut LiftContext<'_>) -> Result<WasmStr> {
+        let (len, utf16) = match cx.options().string_encoding {
+            StringEncoding::Utf8 => (len, false),
+            StringEncoding::Utf16 => (len, true),
+            StringEncoding::CompactUtf16 => {
+                let tag = utf16_tag(cx.memory64());
+                (len & !tag, len & tag != 0)
+            }
+        };
+        let oob = || format_err!("string pointer/length out of bounds of memory");
+        let ptr = usize::try_from(ptr).map_err(|_| oob())?;
+        let len = usize::try_from(len).map_err(|_| oob())?;
         let (byte_len, align) = match cx.options().string_encoding {
             StringEncoding::Utf8 => (Some(len), 1_usize),
-            StringEncoding::Utf16 => (len.checked_mul(2), 2),
-            StringEncoding::CompactUtf16 => {
-                if len & UTF16_TAG == 0 {
-                    (Some(len), 2)
-                } else {
-                    ((len ^ UTF16_TAG).checked_mul(2), 2)
-                }
+            StringEncoding::Utf16 | StringEncoding::CompactUtf16 => {
+                (if utf16 { len.checked_mul(2) } else { Some(len) }, 2)
             }
         };
         debug_assert!(align.is_power_of_two());
@@ -1541,11 +1684,12 @@ impl WasmStr {
         }
         match byte_len.and_then(|len| ptr.checked_add(len)) {
             Some(n) if n <= cx.memory().len() => cx.consume_fuel(n - ptr)?,
-            _ => bail!("string pointer/length out of bounds of memory"),
+            _ => return Err(oob()),
         }
         Ok(WasmStr {
             ptr,
             len,
+            utf16,
             options: cx.options_index(),
             instance: cx.instance_handle(),
         })
@@ -1591,10 +1735,10 @@ impl WasmStr {
             StringEncoding::Utf8 => self.decode_utf8(memory),
             StringEncoding::Utf16 => self.decode_utf16(memory, self.len),
             StringEncoding::CompactUtf16 => {
-                if self.len & UTF16_TAG == 0 {
-                    self.decode_latin1(memory)
+                if self.utf16 {
+                    self.decode_utf16(memory, self.len)
                 } else {
-                    self.decode_utf16(memory, self.len ^ UTF16_TAG)
+                    self.decode_latin1(memory)
                 }
             }
         }
@@ -1649,7 +1793,7 @@ unsafe impl Lift for WasmStr {
         src: &Self::Lower,
     ) -> Result<Self> {
         debug_assert!(matches!(ty, InterfaceType::String));
-        let (ptr, len) = lift_pointer_pair_from_flat(cx, src)?;
+        let (ptr, len) = lift_raw_pointer_pair_from_flat(cx, src);
         WasmStr::new(ptr, len, cx)
     }
 
@@ -1660,8 +1804,8 @@ unsafe impl Lift for WasmStr {
         bytes: &[u8],
     ) -> Result<Self> {
         debug_assert!(matches!(ty, InterfaceType::String));
-        debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
-        let (ptr, len) = lift_pointer_pair_from_memory(cx, bytes)?;
+        debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
+        let (ptr, len) = lift_raw_pointer_pair_from_memory(cx, bytes);
         WasmStr::new(ptr, len, cx)
     }
 }
@@ -1697,7 +1841,7 @@ where
             _ => bad_type_info(),
         };
         let (ptr, len) = lower_list(cx, elem, self)?;
-        lower_pointer_pair_to_flat(cx, dst, ptr, len);
+        lower_pointer_pair_to_flat(cx, dst, ptr, u64::try_from(len)?);
         Ok(())
     }
 
@@ -1711,9 +1855,9 @@ where
             InterfaceType::List(i) => cx.types[i].element,
             _ => bad_type_info(),
         };
-        debug_assert!(offset % (Self::ALIGN32 as usize) == 0);
+        debug_assert!(offset % (Self::align(cx.memory64()) as usize) == 0);
         let (ptr, len) = lower_list(cx, elem, self)?;
-        lower_pointer_pair_to_memory(cx, offset, ptr, len);
+        lower_pointer_pair_to_memory(cx, offset, ptr, u64::try_from(len)?);
         Ok(())
     }
 }
@@ -1741,12 +1885,13 @@ fn lower_list<T, U>(
 where
     T: Lower,
 {
-    let elem_size = T::SIZE32;
+    let memory64 = cx.memory64();
+    let elem_size = T::size(memory64);
     let size = list
         .len()
         .checked_mul(elem_size)
         .ok_or_else(|| format_err!("size overflow copying a list"))?;
-    let ptr = cx.realloc(0, 0, T::ALIGN32, size)?;
+    let ptr = cx.realloc(0, 0, T::align(memory64), size)?;
     T::linear_store_list_to_memory(cx, ty, ptr, list)?;
     Ok((ptr, list.len()))
 }
@@ -1783,14 +1928,15 @@ impl<T: Lift> WasmList<T> {
         cx: &mut LiftContext<'_>,
         elem: InterfaceType,
     ) -> Result<WasmList<T>> {
+        let memory64 = cx.memory64();
         match len
-            .checked_mul(T::SIZE32)
+            .checked_mul(T::size(memory64))
             .and_then(|len| ptr.checked_add(len))
         {
             Some(n) if n <= cx.memory().len() => cx.consume_fuel_array(len, size_of::<T>())?,
             _ => bail!("list pointer/length out of bounds of memory"),
         }
-        if ptr % usize::try_from(T::ALIGN32)? != 0 {
+        if ptr % usize::try_from(T::align(memory64))? != 0 {
             bail!("list pointer is not aligned")
         }
         Ok(WasmList {
@@ -1842,7 +1988,8 @@ impl<T: Lift> WasmList<T> {
         // (and wasm memory can only grow). This could theoretically be
         // unchecked indexing if we're confident enough and it's actually a perf
         // issue one day.
-        let bytes = &cx.memory()[self.ptr + index * T::SIZE32..][..T::SIZE32];
+        let size = T::size(cx.memory64());
+        let bytes = &cx.memory()[self.ptr + index * size..][..size];
         Some(T::linear_lift_from_memory(cx, self.elem, bytes))
     }
 
@@ -1951,7 +2098,7 @@ unsafe impl<T: Lift> Lift for WasmList<T> {
             InterfaceType::List(i) => cx.types[i].element,
             _ => bad_type_info(),
         };
-        debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+        debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
         let (ptr, len) = lift_pointer_pair_from_memory(cx, bytes)?;
         WasmList::new(ptr, len, cx, elem)
     }
@@ -2070,7 +2217,7 @@ macro_rules! map_lifts {
                 ty: InterfaceType,
                 bytes: &[u8],
             ) -> Result<Self> {
-                debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+                debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
                 let (ptr, len) = lift_pointer_pair_from_memory(cx, bytes)?;
                 lift_map(cx, ty, ptr, len)
             }
@@ -2096,7 +2243,7 @@ where
 {
     let map = map_abi(ty, &cx.types);
     let (ptr, len) = lower_map_iter(cx, map, entries)?;
-    lower_pointer_pair_to_flat(cx, dst, ptr, len);
+    lower_pointer_pair_to_flat(cx, dst, ptr, u64::try_from(len)?);
     Ok(())
 }
 
@@ -2111,9 +2258,9 @@ where
     V: Lower + 'a,
 {
     let map = map_abi(ty, &cx.types);
-    debug_assert!(offset % (CanonicalAbiInfo::POINTER_PAIR.align32 as usize) == 0);
+    debug_assert!(offset % (CanonicalAbiInfo::POINTER_PAIR.align(cx.memory64()) as usize) == 0);
     let (ptr, len) = lower_map_iter(cx, map, entries)?;
-    lower_pointer_pair_to_memory(cx, offset, ptr, len);
+    lower_pointer_pair_to_memory(cx, offset, ptr, u64::try_from(len)?);
     Ok(())
 }
 
@@ -2126,24 +2273,22 @@ where
     K: Lower + 'a,
     V: Lower + 'a,
 {
+    let memory64 = cx.memory64();
+    let entry_size = usize::try_from(map.entry_abi.size(memory64))?;
+    let value_offset = usize::try_from(map.value_offset(memory64))?;
     let len = entries.len();
     let size = len
-        .checked_mul(usize::try_from(map.entry_abi.size32)?)
+        .checked_mul(entry_size)
         .ok_or_else(|| format_err!("size overflow copying a map"))?;
-    let ptr = cx.realloc(0, 0, map.entry_abi.align32, size)?;
+    let ptr = cx.realloc(0, 0, map.entry_abi.align(memory64), size)?;
 
     let mut entry_offset = ptr;
     for (key, value) in entries {
         // Keys are the first field in each entry tuple.
         <K as Lower>::linear_lower_to_memory(key, cx, map.key, entry_offset)?;
         // Values start at the precomputed value offset within the tuple.
-        <V as Lower>::linear_lower_to_memory(
-            value,
-            cx,
-            map.value,
-            entry_offset + usize::try_from(map.value_offset32)?,
-        )?;
-        entry_offset += usize::try_from(map.entry_abi.size32)?;
+        <V as Lower>::linear_lower_to_memory(value, cx, map.value, entry_offset + value_offset)?;
+        entry_offset += entry_size;
     }
 
     Ok((ptr, len))
@@ -2218,26 +2363,28 @@ where
     V: Lift,
 {
     let map = map_abi(ty, &cx.types);
+    let memory64 = cx.memory64();
+    let entry_size = usize::try_from(map.entry_abi.size(memory64))?;
+    let value_offset = usize::try_from(map.value_offset(memory64))?;
     match len
-        .checked_mul(usize::try_from(map.entry_abi.size32)?)
+        .checked_mul(entry_size)
         .and_then(|total| ptr.checked_add(total))
     {
         Some(n) if n <= cx.memory().len() => cx.consume_fuel_array(len, size_of::<(K, V)>())?,
         _ => bail!("map pointer/length out of bounds of memory"),
     }
-    if ptr % (map.entry_abi.align32 as usize) != 0 {
+    if ptr % usize::try_from(map.entry_abi.align(memory64))? != 0 {
         bail!("map pointer is not aligned");
     }
 
     let mut result = M::with_capacity(len)?;
     for i in 0..len {
-        let entry_base = ptr + (i * usize::try_from(map.entry_abi.size32)?);
+        let entry_base = ptr + (i * entry_size);
 
-        let key_bytes = &cx.memory()[entry_base..][..K::SIZE32];
+        let key_bytes = &cx.memory()[entry_base..][..K::size(memory64)];
         let key = K::linear_lift_from_memory(cx, map.key, key_bytes)?;
 
-        let value_bytes =
-            &cx.memory()[entry_base + usize::try_from(map.value_offset32)?..][..V::SIZE32];
+        let value_bytes = &cx.memory()[entry_base + value_offset..][..V::size(memory64)];
         let value = V::linear_lift_from_memory(cx, map.value, value_bytes)?;
 
         result.push(key, value)?;
@@ -2496,7 +2643,7 @@ where
         ty: InterfaceType,
         offset: usize,
     ) -> Result<()> {
-        debug_assert!(offset % (Self::ALIGN32 as usize) == 0);
+        debug_assert!(offset % (Self::align(cx.memory64()) as usize) == 0);
         let payload = match ty {
             InterfaceType::Option(ty) => cx.types[ty].ty,
             _ => bad_type_info(),
@@ -2510,7 +2657,7 @@ where
                 val.linear_lower_to_memory(
                     cx,
                     payload,
-                    offset + (Self::INFO.payload_offset32 as usize),
+                    offset + (Self::INFO.payload_offset(cx.memory64()) as usize),
                 )?;
             }
         }
@@ -2543,13 +2690,13 @@ where
         ty: InterfaceType,
         bytes: &[u8],
     ) -> Result<Self> {
-        debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+        debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
         let payload_ty = match ty {
             InterfaceType::Option(ty) => cx.types[ty].ty,
             _ => bad_type_info(),
         };
         let discrim = bytes[0];
-        let payload = &bytes[Self::INFO.payload_offset32 as usize..];
+        let payload = &bytes[Self::INFO.payload_offset(cx.memory64()) as usize..];
         match discrim {
             0 => Ok(None),
             1 => Ok(Some(T::linear_lift_from_memory(cx, payload_ty, payload)?)),
@@ -2762,8 +2909,8 @@ where
             }
             _ => bad_type_info(),
         };
-        debug_assert!(offset % (Self::ALIGN32 as usize) == 0);
-        let payload_offset = Self::INFO.payload_offset32 as usize;
+        debug_assert!(offset % (Self::align(cx.memory64()) as usize) == 0);
+        let payload_offset = Self::INFO.payload_offset(cx.memory64()) as usize;
         match self {
             Ok(e) => {
                 cx.get::<1>(offset)[0] = 0;
@@ -2832,9 +2979,9 @@ where
         ty: InterfaceType,
         bytes: &[u8],
     ) -> Result<Self> {
-        debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+        debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
         let discrim = bytes[0];
-        let payload = &bytes[Self::INFO.payload_offset32 as usize..];
+        let payload = &bytes[Self::INFO.payload_offset(cx.memory64()) as usize..];
         let (ok, err) = match ty {
             InterfaceType::Result(ty) => {
                 let ty = &cx.types[ty];
@@ -2843,8 +2990,12 @@ where
             _ => bad_type_info(),
         };
         match discrim {
-            0 => Ok(Ok(load_option(cx, ok, &payload[..T::SIZE32])?)),
-            1 => Ok(Err(load_option(cx, err, &payload[..E::SIZE32])?)),
+            0 => Ok(Ok(load_option(cx, ok, &payload[..T::size(cx.memory64())])?)),
+            1 => Ok(Err(load_option(
+                cx,
+                err,
+                &payload[..E::size(cx.memory64())],
+            )?)),
             _ => bail!("invalid expected discriminant"),
         }
     }
@@ -2986,7 +3137,7 @@ macro_rules! impl_component_ty_for_tuples {
                 ty: InterfaceType,
                 mut _offset: usize,
             ) -> Result<()> {
-                debug_assert!(_offset % (Self::ALIGN32 as usize) == 0);
+                debug_assert!(_offset % (Self::align(cx.memory64()) as usize) == 0);
                 let types = match ty {
                     InterfaceType::Tuple(t) => &cx.types[t].types,
                     _ => bad_type_info(),
@@ -2995,7 +3146,7 @@ macro_rules! impl_component_ty_for_tuples {
                 let mut _types = types.iter();
                 $(
                     let ty = *_types.next().unwrap_or_else(bad_type_info);
-                    $t.linear_lower_to_memory(cx, ty, $t::ABI.next_field32_size(&mut _offset))?;
+                    $t.linear_lower_to_memory(cx, ty, $t::ABI.next_field_size(cx.memory64(), &mut _offset))?;
                 )*
                 Ok(())
             }
@@ -3023,7 +3174,7 @@ macro_rules! impl_component_ty_for_tuples {
 
             #[inline]
             fn linear_lift_from_memory(cx: &mut LiftContext<'_>, ty: InterfaceType, bytes: &[u8]) -> Result<Self> {
-                debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+                debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
                 let types = match ty {
                     InterfaceType::Tuple(t) => &cx.types[t].types,
                     _ => bad_type_info(),
@@ -3032,7 +3183,7 @@ macro_rules! impl_component_ty_for_tuples {
                 let mut _offset = 0;
                 $(
                     let ty = *_types.next().unwrap_or_else(bad_type_info);
-                    let $t = $t::linear_lift_from_memory(cx, ty, &bytes[$t::ABI.next_field32_size(&mut _offset)..][..$t::SIZE32])?;
+                    let $t = $t::linear_lift_from_memory(cx, ty, &bytes[$t::ABI.next_field_size(cx.memory64(), &mut _offset)..][..$t::size(cx.memory64())])?;
                 )*
                 Ok(($($t,)*))
             }
@@ -3096,13 +3247,14 @@ where
         ty: InterfaceType,
         offset: usize,
     ) -> Result<()> {
-        debug_assert!(offset % (Self::ALIGN32 as usize) == 0);
+        debug_assert!(offset % (Self::align(cx.memory64()) as usize) == 0);
         let element = match ty {
             InterfaceType::FixedLengthList(ty) => cx.types[ty].element,
             _ => bad_type_info(),
         };
+        let size = T::size(cx.memory64());
         for (i, val) in self.iter().enumerate() {
-            val.linear_lower_to_memory(cx, element, offset + i * T::SIZE32)?;
+            val.linear_lower_to_memory(cx, element, offset + i * size)?;
         }
         Ok(())
     }
@@ -3129,15 +3281,16 @@ where
         ty: InterfaceType,
         bytes: &[u8],
     ) -> Result<Self> {
-        debug_assert!((bytes.as_ptr() as usize) % (Self::ALIGN32 as usize) == 0);
+        debug_assert!((bytes.as_ptr() as usize) % (Self::align(cx.memory64()) as usize) == 0);
         let element = match ty {
             InterfaceType::FixedLengthList(ty) => cx.types[ty].element,
             _ => bad_type_info(),
         };
+        let size = T::size(cx.memory64());
         let mut offset = 0;
         array_try_from_fn(|_n| {
-            let res = T::linear_lift_from_memory(cx, element, &bytes[offset..offset + T::SIZE32]);
-            offset += T::SIZE32;
+            let res = T::linear_lift_from_memory(cx, element, &bytes[offset..offset + size]);
+            offset += size;
             res
         })
     }

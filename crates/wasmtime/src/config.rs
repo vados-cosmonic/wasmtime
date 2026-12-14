@@ -1411,8 +1411,14 @@ impl Config {
 
     /// This corresponds to the 🚝 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     ///
     /// [proposal]:
     ///     https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
@@ -1424,8 +1430,14 @@ impl Config {
 
     /// This corresponds to the 🚟 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     ///
     /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model-async")]
@@ -1446,8 +1458,14 @@ impl Config {
 
     /// This corresponds to the 📝 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     ///
     /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model")]
@@ -1461,8 +1479,14 @@ impl Config {
     ///
     /// This corresponds to the 🛸 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     ///
     /// [proposal]: https://github.com/WebAssembly/component-model/issues/525
     #[cfg(feature = "component-model")]
@@ -1490,8 +1514,14 @@ impl Config {
     ///
     /// This corresponds to the 🐘 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_memory64(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM64, enable);
@@ -1500,8 +1530,14 @@ impl Config {
 
     /// This corresponds to the 🔧 emoji in the component model specification.
     ///
-    /// Please note that Wasmtime's support for this feature is _very_
-    /// incomplete.
+    /// When enabled components may use 64-bit linear memories with the
+    /// canonical ABI, in which case pointers and lengths are 64-bit values.
+    /// This requires [`Config::wasm_memory64`] to be enabled as well.
+    ///
+    /// Please note that Wasmtime's support for this feature is still
+    /// incomplete: resources represented with an `i64`, `context.{get,set}`
+    /// with an `i64` type, and `thread.new-indirect` with a 64-bit table or
+    /// an `i64` closure are rejected when a component is compiled.
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_fixed_length_lists(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::CM_FIXED_LENGTH_LISTS, enable);

@@ -117,6 +117,13 @@ impl ItemCount {
         }
     }
 
+    /// Same as `Self::new` but takes a `u64`, the count provided by a guest
+    /// with a 64-bit linear memory or a zero-extended count from a 32-bit one.
+    fn new_u64(count: u64) -> Result<Self, Trap> {
+        let count = u32::try_from(count).map_err(|_| Trap::StreamOpTooBig)?;
+        Self::new(count)
+    }
+
     /// Same as `Self::new` but takes a `usize`.
     fn new_usize(count: usize) -> Result<Self, Trap> {
         let count = u32::try_from(count).map_err(|_| Trap::StreamOpTooBig)?;
@@ -265,13 +272,14 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
 
     // Note that validation only happens with operations that have a payload.
     if let Some(ty) = ty.payload(lower.types).copied() {
-        if address % usize::try_from(T::ALIGN32)? != 0 {
+        let memory64 = lower.memory64();
+        if address % usize::try_from(T::align(memory64))? != 0 {
             bail!("read pointer not aligned");
         }
         lower
             .as_slice()
             .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
+            .and_then(|b| b.get(..T::size(memory64).checked_mul(count)?))
             .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
 
         T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
@@ -302,12 +310,13 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
             Some(ty) => ty,
             None => bail_bug!("type required for non-unit lift"),
         };
-        if address % usize::try_from(T::ALIGN32)? != 0 {
+        let memory64 = lift.memory64();
+        if address % usize::try_from(T::align(memory64))? != 0 {
             bail!("write pointer not aligned");
         }
         lift.memory()
             .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
+            .and_then(|b| b.get(..T::size(memory64).checked_mul(count)?))
             .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
 
         let list = &WasmList::new(address, count, lift, ty)?;
@@ -915,7 +924,7 @@ impl<'a, T> Source<'a, T> {
                 cx,
                 ty.copied(),
                 buffer,
-                address + (T::SIZE32 * guest_offset.as_usize()),
+                address + (T::size(cx.memory64()) * guest_offset.as_usize()),
                 count.as_usize() - guest_offset.as_usize(),
             )?;
 
@@ -3177,12 +3186,13 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                 let producer = producer.clone();
                 move |mut store: StoreContextMut<D>| {
                     let mut state = producer.take()?;
+                    let memory64 = instance.options(store.0, options).memory64();
                     lower::<T, B, D>(
                         store.as_context_mut(),
                         instance,
                         options,
                         ty,
-                        address + (T::SIZE32 * guest_offset.as_usize()),
+                        address + (T::size(memory64) * guest_offset.as_usize()),
                         count.as_usize() - guest_offset.as_usize(),
                         &mut state.buffer,
                     )?;
@@ -3451,8 +3461,10 @@ impl Instance {
         // This was already validated in `check_bounds` when the read/write was
         // issued, so failure here is a bug.
         //
-        // FIXME(#4311): this and the rest of this function use the 32-bit
-        // layout of payloads, which needs memory64 handling.
+        // Note that the layout of payloads depends on whether each side has a
+        // 32-bit or a 64-bit linear memory, and the two sides may differ.
+        let write_memory64 = write_component.env_component().options[write_options].memory64();
+        let read_memory64 = read_component.env_component().options[read_options].memory64();
         let write_payload_ty = write_ty.payload(write_types);
         let write_abi = match write_payload_ty {
             Some(ty) => write_types.canonical_abi(ty),
@@ -3460,10 +3472,10 @@ impl Instance {
         };
         let write_length_in_bytes = match flat_abi {
             Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(write_abi.size32)? * count,
+            None => usize::try_from(write_abi.size(write_memory64))? * count,
         };
         if write_payload_ty.is_some() {
-            if write_address % usize::try_from(write_abi.align32)? != 0 {
+            if write_address % usize::try_from(write_abi.align(write_memory64))? != 0 {
                 bail_bug!("write pointer not aligned");
             }
             if write_instance
@@ -3483,10 +3495,10 @@ impl Instance {
         };
         let read_length_in_bytes = match flat_abi {
             Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(read_abi.size32)? * count,
+            None => usize::try_from(read_abi.size(read_memory64))? * count,
         };
         if read_payload_ty.is_some() {
-            if read_address % usize::try_from(read_abi.align32)? != 0 {
+            if read_address % usize::try_from(read_abi.align(read_memory64))? != 0 {
                 bail_bug!("read pointer not aligned");
             }
             if read_instance
@@ -3524,10 +3536,11 @@ impl Instance {
                 if let Some(val) = val {
                     let lower =
                         &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
-                    let ptr = func::validate_inbounds_dynamic(
+                    let ptr = func::validate_inbounds(
                         read_abi,
+                        lower.memory64(),
                         lower.as_slice(),
-                        &ValRaw::u32(read_address.try_into()?),
+                        read_address,
                     )?;
                     let ty = match read_payload_ty {
                         Some(ty) => ty,
@@ -3613,7 +3626,7 @@ impl Instance {
                     lift.consume_fuel_array(count, size_of::<Val>())?;
 
                     let values = (0..count).map(|index| {
-                        let size = usize::try_from(write_abi.size32)?;
+                        let size = usize::try_from(write_abi.size(write_memory64))?;
                         Val::load(lift, *write_payload_ty, &bytes[(index * size)..][..size])
                     });
                     let values: Vec<_> = values.try_collect::<TryVec<_>, Error>()?.into();
@@ -3626,7 +3639,7 @@ impl Instance {
                     let mut ptr = read_address;
                     for value in values {
                         value.store(lower, *read_payload_ty, ptr)?;
-                        ptr += usize::try_from(read_abi.size32)?;
+                        ptr += usize::try_from(read_abi.size(read_memory64))?;
                     }
                 }
             }
@@ -3655,9 +3668,9 @@ impl Instance {
             return Ok(());
         };
         let abi = types.canonical_abi(&payload);
-        // FIXME(#4311): needs memory64 handling
-        let size = usize::try_from(abi.size32)?;
-        let align = usize::try_from(abi.align32)?;
+        let memory64 = self.options(store, options).memory64();
+        let size = usize::try_from(abi.size(memory64))?;
+        let align = usize::try_from(abi.align(memory64))?;
         if address % align != 0 {
             bail!("buffer pointer not aligned");
         }
@@ -3677,12 +3690,14 @@ impl Instance {
         options: OptionsIndex,
         flat_abi: Option<FlatAbi>,
         handle: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<ReturnCode> {
-        let count = ItemCount::new(count)?;
+        let count = ItemCount::new_u64(count)?;
 
-        let address = usize::try_from(address)?;
+        // Note that `address` is never truncated here: a pointer which doesn't
+        // fit in a host `usize` is necessarily out of bounds.
+        let address = func::guest_u64_to_usize(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
         let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
@@ -3802,9 +3817,10 @@ impl Instance {
 
                 let instance = read_instance.id().get(store.0);
                 let types = instance.component().types();
-                // FIXME(#4311): needs memory64 handling
+                let read_memory64 =
+                    instance.component().env_component().options[read_options].memory64();
                 let item_size = match read_ty.payload(types) {
-                    Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
+                    Some(ty) => usize::try_from(types.canonical_abi(ty).size(read_memory64))?,
                     None => 0,
                 };
                 let concurrent_state = store.0.concurrent_state_mut()?;
@@ -3934,12 +3950,14 @@ impl Instance {
         options: OptionsIndex,
         flat_abi: Option<FlatAbi>,
         handle: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<ReturnCode> {
-        let count = ItemCount::new(count)?;
+        let count = ItemCount::new_u64(count)?;
 
-        let address = usize::try_from(address)?;
+        // Note that `address` is never truncated here: a pointer which doesn't
+        // fit in a host `usize` is necessarily out of bounds.
+        let address = func::guest_u64_to_usize(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
         let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
@@ -4043,9 +4061,10 @@ impl Instance {
 
                 let instance = write_instance.id().get(store.0);
                 let types = instance.component().types();
-                // FIXME(#4311): needs memory64 handling
+                let write_memory64 =
+                    instance.component().env_component().options[write_options].memory64();
                 let item_size = match write_ty.payload(types) {
-                    Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
+                    Some(ty) => usize::try_from(types.canonical_abi(ty).size(write_memory64))?,
                     None => 0,
                 };
                 let concurrent_state = store.0.concurrent_state_mut()?;
@@ -4488,14 +4507,16 @@ impl Instance {
         store: &mut StoreOpaque,
         ty: TypeComponentLocalErrorContextTableIndex,
         options: OptionsIndex,
-        debug_msg_address: u32,
-        debug_msg_len: u32,
+        debug_msg_address: u64,
+        debug_msg_len: u64,
     ) -> Result<u32> {
         let lift_ctx = &mut LiftContext::new(store, options, self)?;
+        // Note that the address and length here are zero-extended for 32-bit
+        // memories, in which case only the low 32 bits are read when lifting.
         let debug_msg = String::linear_lift_from_flat(
             lift_ctx,
             InterfaceType::String,
-            &[ValRaw::u32(debug_msg_address), ValRaw::u32(debug_msg_len)],
+            &[ValRaw::u64(debug_msg_address), ValRaw::u64(debug_msg_len)],
         )?;
 
         // Create a new ErrorContext that is tracked along with other concurrent state
@@ -4531,7 +4552,7 @@ impl Instance {
         ty: TypeComponentLocalErrorContextTableIndex,
         options: OptionsIndex,
         err_ctx_handle: u32,
-        debug_msg_address: u32,
+        debug_msg_address: u64,
     ) -> Result<()> {
         // Retrieve the error context and internal debug message
         let handle_table_id_rep = self
@@ -4547,19 +4568,21 @@ impl Instance {
         let debug_msg = debug_msg.clone();
 
         let lower_cx = &mut LowerContext::new(store, options, self);
-        let debug_msg_address = usize::try_from(debug_msg_address)?;
-        if debug_msg_address % usize::try_from(<str as ComponentType>::ALIGN32)? != 0 {
+        let memory64 = lower_cx.memory64();
+        let debug_msg_address = usize::try_from(debug_msg_address)
+            .map_err(|_| crate::format_err!("invalid debug message pointer: out of bounds"))?;
+        if debug_msg_address % usize::try_from(<str as ComponentType>::align(memory64))? != 0 {
             bail!("invalid debug message pointer: not aligned");
         }
         // Lower the string into the component's memory.
         //
-        // Note that the "8" here is the size of a WIT `string` in linear
-        // memory, the ptr+length. This'll need to be updated when `memory64`
-        // comes along. (FIXME(#4311))
+        // Note that the size here is the size of a WIT `string` in linear
+        // memory, the ptr+length, which is 8 bytes for 32-bit memories and 16
+        // bytes for 64-bit memories.
         let offset = lower_cx
             .as_slice()
             .get(debug_msg_address..)
-            .and_then(|b| b.get(..8))
+            .and_then(|b| b.get(..<str as ComponentType>::size(memory64)))
             .map(|_| debug_msg_address)
             .ok_or_else(|| crate::format_err!("invalid debug message pointer: out of bounds"))?;
         debug_msg

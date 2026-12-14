@@ -1623,9 +1623,13 @@ impl<'a> Inliner<'a> {
         let data_model = match options.data_model {
             DataModel::Gc {} => dfg::CanonicalOptionsDataModel::Gc {},
             DataModel::LinearMemory { memory, realloc } => {
+                let memory64 = memory
+                    .as_ref()
+                    .is_some_and(|(_, ty)| ty.idx_type == crate::IndexType::I64);
                 dfg::CanonicalOptionsDataModel::LinearMemory {
                     memory: memory.map(|(export, _)| self.result.memories.push(export)),
                     realloc: realloc.map(|def| self.result.reallocs.push(def)),
+                    memory64,
                 }
             }
         };

@@ -465,6 +465,7 @@ where
             let ptr = unsafe { rest[0].assume_init_ref() };
             Destination::Memory(validate_inbounds_dynamic(
                 &result_tys.abi,
+                lower.memory64(),
                 lower.as_slice(),
                 ptr,
             )?)
@@ -513,7 +514,7 @@ where
             // should be safe to use.
             let ptr = unsafe { rest[0].assume_init_ref() };
             let result_tys = &lower.types[fty.results];
-            validate_inbounds_dynamic(&result_tys.abi, lower.as_slice(), ptr)?
+            validate_inbounds_dynamic(&result_tys.abi, lower.memory64(), lower.as_slice(), ptr)?
         } else {
             // If there's no return pointer then `R` should have an
             // empty flat representation. In this situation pretend the return
@@ -586,6 +587,7 @@ where
                 let ptr = unsafe { storage[0].assume_init_ref() };
                 Source::Memory(validate_inbounds_dynamic(
                     &param_tys.abi,
+                    lift.memory64(),
                     lift.memory(),
                     ptr,
                 )?)
@@ -687,7 +689,7 @@ where
                 P::linear_lift_from_flat(cx, ty, storage)
             }
             Source::Memory(offset) => {
-                P::linear_lift_from_memory(cx, ty, &cx.memory()[offset..][..P::SIZE32])
+                P::linear_lift_from_memory(cx, ty, &cx.memory()[offset..][..P::size(cx.memory64())])
             }
         }
     }
@@ -774,9 +776,10 @@ where
             }
             Source::Memory(mut offset) => {
                 for ty in param_tys.types.iter() {
+                    let memory64 = cx.memory64();
                     let abi = cx.types.canonical_abi(ty);
-                    let size = usize::try_from(abi.size32).unwrap();
-                    let memory = &cx.memory()[abi.next_field32_size(&mut offset)..][..size];
+                    let size = usize::try_from(abi.size(memory64)).unwrap();
+                    let memory = &cx.memory()[abi.next_field_size(memory64, &mut offset)..][..size];
                     params.push(Val::load(cx, *ty, memory)?);
                 }
             }
@@ -805,7 +808,10 @@ where
             }
             Destination::Memory(mut ptr) => {
                 for (val, ty) in result_vals.iter().zip(result_tys.types.iter()) {
-                    let offset = cx.types.canonical_abi(ty).next_field32_size(&mut ptr);
+                    let offset = cx
+                        .types
+                        .canonical_abi(ty)
+                        .next_field_size(cx.memory64(), &mut ptr);
                     val.store(cx, *ty, offset)?;
                 }
             }
@@ -814,17 +820,42 @@ where
     }
 }
 
+/// Validates that `ptr`, the flat representation of a pointer provided by the
+/// guest, is aligned and in-bounds for a value described by `abi`.
+///
+/// The `memory64` argument indicates whether `memory` is a 64-bit linear
+/// memory, in which case `ptr` is an `i64` and the 64-bit layout in `abi` is
+/// used. All arithmetic here is checked and no truncation of the
+/// guest-provided value happens.
 pub(crate) fn validate_inbounds_dynamic(
     abi: &CanonicalAbiInfo,
+    memory64: bool,
     memory: &[u8],
     ptr: &ValRaw,
 ) -> Result<usize> {
-    // FIXME(#4311): needs memory64 support
-    let ptr = usize::try_from(ptr.get_u32())?;
-    if ptr % usize::try_from(abi.align32)? != 0 {
+    let ptr = if memory64 {
+        match usize::try_from(ptr.get_u64()) {
+            Ok(ptr) => ptr,
+            Err(_) => bail!("pointer out of bounds"),
+        }
+    } else {
+        usize::try_from(ptr.get_u32())?
+    };
+    validate_inbounds(abi, memory64, memory, ptr)
+}
+
+/// Same as `validate_inbounds_dynamic` except that `ptr` has already been
+/// converted, without truncation, from the guest's representation.
+pub(crate) fn validate_inbounds(
+    abi: &CanonicalAbiInfo,
+    memory64: bool,
+    memory: &[u8],
+    ptr: usize,
+) -> Result<usize> {
+    if ptr % usize::try_from(abi.align(memory64))? != 0 {
         bail!("pointer not aligned");
     }
-    let end = match ptr.checked_add(usize::try_from(abi.size32).unwrap()) {
+    let end = match ptr.checked_add(usize::try_from(abi.size(memory64)).unwrap()) {
         Some(n) => n,
         None => bail!("pointer size overflow"),
     };

@@ -3569,7 +3569,10 @@ impl Instance {
         caller_info: CallerInfo,
     ) -> Result<()> {
         enum ResultInfo {
-            Heap { results: u32 },
+            // Note that the return pointer is kept as-is from the caller, which
+            // is an `i32` or an `i64` depending on the caller's linear memory.
+            // It's forwarded to `return_` which validates it.
+            Heap { results: ValRaw },
             Stack { result_count: u32 },
         }
 
@@ -3578,9 +3581,8 @@ impl Instance {
                 has_result: true,
                 params,
             } => ResultInfo::Heap {
-                // FIXME(#4311): needs to read an i64 for memory64
                 results: match params.last() {
-                    Some(r) => r.get_u32(),
+                    Some(r) => *r,
                     None => bail_bug!("retptr missing"),
                 },
             },
@@ -3591,9 +3593,8 @@ impl Instance {
                 result_count,
                 params,
             } if *result_count > u32::try_from(MAX_FLAT_RESULTS)? => ResultInfo::Heap {
-                // FIXME(#4311): needs to read an i64 for memory64
                 results: match params.last() {
-                    Some(r) => r.get_u32(),
+                    Some(r) => *r,
                     None => bail_bug!("arg ptr missing"),
                 },
             },
@@ -3681,7 +3682,7 @@ impl Instance {
                     let mut store = token.as_context_mut(store);
                     let mut my_src = src.to_owned(); // TODO: use stack to avoid allocation?
                     if let ResultInfo::Heap { results } = &result_info {
-                        my_src.push(ValRaw::u32(*results));
+                        my_src.push(*results);
                     }
 
                     // SAFETY: `return_` is a valid `*mut VMFuncRef` from
@@ -4418,7 +4419,7 @@ impl Instance {
         store: &mut StoreOpaque,
         options: OptionsIndex,
         set: u32,
-        payload: u32,
+        payload: u64,
     ) -> Result<u32> {
         let &CanonicalOptions {
             instance: caller_instance,
@@ -4448,7 +4449,7 @@ impl Instance {
         store: &mut StoreOpaque,
         options: OptionsIndex,
         set: u32,
-        payload: u32,
+        payload: u64,
     ) -> Result<u32> {
         let &CanonicalOptions {
             instance: caller_instance,
@@ -4814,10 +4815,19 @@ impl Instance {
                 }
             }
         };
-        let ptr = crate::component::func::validate_inbounds_dynamic(
-            &CanonicalAbiInfo::POINTER_PAIR,
+        // The payload written here is always a pair of `i32` values
+        // regardless of the width of the linear memory, only the pointer to
+        // the payload differs in size.
+        const PAYLOAD: CanonicalAbiInfo = CanonicalAbiInfo::record_static(&[
+            CanonicalAbiInfo::SCALAR4,
+            CanonicalAbiInfo::SCALAR4,
+        ]);
+        let memory64 = self.options(store, params.options).memory64();
+        let ptr = crate::component::func::validate_inbounds(
+            &PAYLOAD,
+            memory64,
             self.options_memory(store, params.options),
-            &ValRaw::u32(params.payload),
+            crate::component::func::guest_u64_to_usize(params.payload)?,
         )?;
         let memory = self
             .options_memory_range_mut(store, params.options, ptr, 8)
@@ -5159,7 +5169,7 @@ pub trait VMComponentAsyncStore {
         ty: TypeFutureTableIndex,
         options: OptionsIndex,
         future: u32,
-        address: u32,
+        address: u64,
     ) -> Result<u32>;
 
     /// The `future.read` intrinsic.
@@ -5170,7 +5180,7 @@ pub trait VMComponentAsyncStore {
         ty: TypeFutureTableIndex,
         options: OptionsIndex,
         future: u32,
-        address: u32,
+        address: u64,
     ) -> Result<u32>;
 
     /// The `future.drop-writable` intrinsic.
@@ -5189,8 +5199,8 @@ pub trait VMComponentAsyncStore {
         ty: TypeStreamTableIndex,
         options: OptionsIndex,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32>;
 
     /// The `stream.read` intrinsic.
@@ -5201,8 +5211,8 @@ pub trait VMComponentAsyncStore {
         ty: TypeStreamTableIndex,
         options: OptionsIndex,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32>;
 
     /// The "fast-path" implementation of the `stream.write` intrinsic for
@@ -5216,8 +5226,8 @@ pub trait VMComponentAsyncStore {
         payload_size: u32,
         payload_align: u32,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32>;
 
     /// The "fast-path" implementation of the `stream.read` intrinsic for "flat"
@@ -5231,8 +5241,8 @@ pub trait VMComponentAsyncStore {
         payload_size: u32,
         payload_align: u32,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32>;
 
     /// The `stream.drop-writable` intrinsic.
@@ -5250,7 +5260,7 @@ pub trait VMComponentAsyncStore {
         ty: TypeComponentLocalErrorContextTableIndex,
         options: OptionsIndex,
         err_ctx_handle: u32,
-        debug_msg_address: u32,
+        debug_msg_address: u64,
     ) -> Result<()>;
 
     /// The `thread.new-indirect` intrinsic
@@ -5352,7 +5362,7 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         ty: TypeFutureTableIndex,
         options: OptionsIndex,
         future: u32,
-        address: u32,
+        address: u64,
     ) -> Result<u32> {
         instance
             .guest_write(
@@ -5375,7 +5385,7 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         ty: TypeFutureTableIndex,
         options: OptionsIndex,
         future: u32,
-        address: u32,
+        address: u64,
     ) -> Result<u32> {
         instance
             .guest_read(
@@ -5398,8 +5408,8 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         ty: TypeStreamTableIndex,
         options: OptionsIndex,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32> {
         instance
             .guest_write(
@@ -5422,8 +5432,8 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         ty: TypeStreamTableIndex,
         options: OptionsIndex,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32> {
         instance
             .guest_read(
@@ -5457,8 +5467,8 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         payload_size: u32,
         payload_align: u32,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32> {
         instance
             .guest_write(
@@ -5486,8 +5496,8 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         payload_size: u32,
         payload_align: u32,
         stream: u32,
-        address: u32,
-        count: u32,
+        address: u64,
+        count: u64,
     ) -> Result<u32> {
         instance
             .guest_read(
@@ -5521,7 +5531,7 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         ty: TypeComponentLocalErrorContextTableIndex,
         options: OptionsIndex,
         err_ctx_handle: u32,
-        debug_msg_address: u32,
+        debug_msg_address: u64,
     ) -> Result<()> {
         instance.error_context_debug_message(
             StoreContextMut(self),
@@ -7151,7 +7161,9 @@ fn unpack_callback_code(code: u32) -> (u32, u32) {
 struct WaitableCheckParams {
     set: TableId<WaitableSet>,
     options: OptionsIndex,
-    payload: u32,
+    /// The guest's pointer to where the event is written, zero-extended for
+    /// 32-bit memories.
+    payload: u64,
 }
 
 /// Indicates whether `ComponentInstance::waitable_check` is being called for

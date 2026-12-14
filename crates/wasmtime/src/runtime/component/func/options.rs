@@ -51,6 +51,11 @@ pub struct LowerContext<'a, T: 'static> {
 
     /// Whether to allow `options.realloc` to be used when lowering.
     allow_realloc: bool,
+
+    /// Whether `options` refer to a 64-bit linear memory, in which case the
+    /// 64-bit variant of the canonical ABI is used for pointers, lengths, and
+    /// memory layouts.
+    memory64: bool,
 }
 
 #[doc(hidden)]
@@ -74,6 +79,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: true,
+            memory64: component.env_component().options[options].memory64(),
         }
     }
 
@@ -98,6 +104,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: false,
+            memory64: component.env_component().options[options].memory64(),
         }
     }
 
@@ -119,6 +126,17 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// Returns the canonical options that are being used during lifting.
     pub fn options(&self) -> &CanonicalOptions {
         &self.instance().component().env_component().options[self.options]
+    }
+
+    /// Returns whether the linear memory being lowered into is a 64-bit
+    /// memory.
+    ///
+    /// This dictates the size and alignment of pointers and lengths in the
+    /// canonical ABI, and consequently the layout of all types containing
+    /// them.
+    #[inline]
+    pub fn memory64(&self) -> bool {
+        self.memory64
     }
 
     /// Returns a view into memory as a slice of bytes.
@@ -187,7 +205,6 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         let (component, store) = self.instance.component_and_store_mut(self.store.0);
         let instance = self.instance.id().get(store);
         let options = &component.env_component().options[self.options];
-        let realloc_ty = component.realloc_func_ty();
         let realloc = match options.data_model {
             CanonicalOptionsDataModel::Gc {} => unreachable!(),
             CanonicalOptionsDataModel::LinearMemory(m) => m.realloc.unwrap(),
@@ -195,40 +212,72 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         let realloc = instance.runtime_realloc(realloc);
         let mut flags = instance.instance_flags(options.instance);
 
-        let params = (
-            u32::try_from(old)?,
-            u32::try_from(old_size)?,
-            old_align,
-            u32::try_from(new_size)?,
-        );
-
-        // FIXME(#4311): needs memory64 treatment, where realloc's signature
-        // uses i64 pointers and sizes
-        type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
-
         // Invoke the wasm malloc function using its raw and statically known
-        // signature.
+        // signature, which uses `i32` for all parameters and the result with
+        // 32-bit memories and `i64` with 64-bit memories.
         //
         // Per the canonical ABI `realloc` always runs with `may_leave` cleared
         // so it can't call imports or intrinsics.
-        let result = unsafe {
+        //
+        // SAFETY: the type of `realloc` was validated during compilation of
+        // the component to exactly match `Component::realloc_func_ty` for
+        // the width of this memory, which is also what the `TypedFunc`
+        // signatures used here correspond to.
+        let prev_may_leave = unsafe {
             let prev_may_leave = flags.may_leave();
             flags.set_may_leave(store, false);
-            let result = ReallocFunc::call_raw(
-                &mut StoreContextMut(store),
-                &realloc_ty,
-                realloc,
-                params,
-                CallKind::Component,
-            );
-            flags.set_may_leave(store, prev_may_leave);
-            result?
+            prev_may_leave
         };
+        let result = if self.memory64 {
+            type ReallocFunc = crate::TypedFunc<(u64, u64, u64, u64), u64>;
+            let params = (
+                u64::try_from(old)?,
+                u64::try_from(old_size)?,
+                u64::from(old_align),
+                u64::try_from(new_size)?,
+            );
+            unsafe {
+                ReallocFunc::call_raw(
+                    &mut StoreContextMut(store),
+                    component.realloc_func_ty(true),
+                    realloc,
+                    params,
+                    CallKind::Component,
+                )
+            }
+            // If the pointer doesn't fit in a host `usize` then it's
+            // necessarily out-of-bounds of linear memory.
+            .and_then(|ptr| match usize::try_from(ptr) {
+                Ok(ptr) => Ok(ptr),
+                Err(_) => bail!("realloc return: beyond end of memory"),
+            })
+        } else {
+            type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
+            let params = (
+                u32::try_from(old)?,
+                u32::try_from(old_size)?,
+                old_align,
+                u32::try_from(new_size)?,
+            );
+            unsafe {
+                ReallocFunc::call_raw(
+                    &mut StoreContextMut(store),
+                    component.realloc_func_ty(false),
+                    realloc,
+                    params,
+                    CallKind::Component,
+                )
+            }
+            .and_then(|ptr| Ok(usize::try_from(ptr)?))
+        };
+        unsafe {
+            flags.set_may_leave(store, prev_may_leave);
+        }
+        let result = result?;
 
-        if result % old_align != 0 {
+        if result % usize::try_from(old_align)? != 0 {
             bail!("realloc return: result not aligned");
         }
-        let result = usize::try_from(result)?;
 
         if self
             .as_slice()
@@ -391,6 +440,10 @@ pub struct LiftContext<'a> {
     /// This is decremented for strings/lists, for example, to cap the size of
     /// data the host allocates on behalf of the guest.
     hostcall_fuel: usize,
+
+    /// Whether `memory` is a 64-bit linear memory, see
+    /// `LowerContext::memory64` for more information.
+    memory64: bool,
 }
 
 #[doc(hidden)]
@@ -426,6 +479,7 @@ impl<'a> LiftContext<'a> {
         let (task_state, host_table, handle_counter, host_resource_data, instance) =
             store.lift_context_parts(instance_handle);
         let (component, instance) = instance.component_and_self();
+        let memory64 = component.env_component().options[options].memory64();
 
         Ok(LiftContext {
             store_id,
@@ -440,6 +494,7 @@ impl<'a> LiftContext<'a> {
             handle_counter,
             host_resource_data,
             hostcall_fuel,
+            memory64,
         })
     }
 
@@ -462,6 +517,15 @@ impl<'a> LiftContext<'a> {
     /// operation.
     pub fn memory(&self) -> &'a [u8] {
         self.memory
+    }
+
+    /// Returns whether the linear memory being lifted from is a 64-bit
+    /// memory.
+    ///
+    /// See `LowerContext::memory64` for more information.
+    #[inline]
+    pub fn memory64(&self) -> bool {
+        self.memory64
     }
 
     /// Returns an identifier for the store from which this `LiftContext` was
